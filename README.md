@@ -145,6 +145,13 @@ An empty card shows a dotted outline.
   come from the cartridge's sector map. Guest erase and track writes update the
   in-memory image. Save downloads its current contents and clears the badge,
   while Eject discards them.
+
+  Some `.mdv` images have stale checksums. On insertion, qlrun checks each
+  written sector against the cartridge's sector map. It supplies corrected
+  header checksums when the medium name and ID match, and corrected block
+  and data checksums when the file and block numbers also match. This applies
+  to reads only. Save preserves the original bytes unless the QL writes to
+  them. Damaged file contents can still pass these checks.
 - Turbo - run the machine at up to eight times normal speed while either
   Microdrive is transferring a read in the current field. It is enabled by
   default. Intermediate video fields are assembled but not presented or

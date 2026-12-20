@@ -100,14 +100,16 @@ const microdriveHeaderGapEndOffset = 6;
 const qlaySectorHeaderOffset = 12;
 const qlaySectorHeaderFlag = 0xFF;
 const qlaySectorHeaderSize = 14;
-const qlaySectorHeaderChecksumOffset = 26;
+const qlaySectorHeaderChecksumOffset = qlaySectorHeaderOffset + qlaySectorHeaderSize;
 const qlayChecksumSeed = 0x0F0F;
 const qlayBlockPreambleOffset = 28;
 const qlayBlockGapEndOffset = 34;
 const qlayBlockHeaderOffset = 40;
+const qlayBlockChecksumOffset = 42;
 const qlayDataPreambleOffset = 44;
 const qlayDataOffset = 52;
-const qlayGapOffset = 566;
+const qlayDataChecksumOffset = 564;
+const qlayGapOffset = qlayDataChecksumOffset + 2;
 const qlayFormatGapOffset = 652;
 /**
  * Where the splice cuts the record written just before it during a FORMAT:
@@ -123,6 +125,7 @@ const microdriveLatchHoldPairs = 4;
 const qlayBadFileId = 0xFF;
 const qlayFreeFileId = 0xFD;
 const qlayMapFileId = 0xF8;
+const qlayAlternateMapFileId = 0x80;
 const qlayMapEntries = 255;
 const transmitMicrodriveModeBit = 0x10;
 const transmitSer2Bit = 0x08;
@@ -205,8 +208,10 @@ for (let ink = 0; ink < 16; ink += 1) {
  */
 
 /**
- * A QLAY cartridge in a drive. `unformatted` marks a New cartridge until a
- * FORMAT of it ends. `formatting` is set while a FORMAT writes or verifies it,
+ * A QLAY cartridge in a drive. `checksumBytes` overrides stale checksums
+ * during reads without changing the image saved by the user.
+ * `unformatted` marks a New cartridge until its first FORMAT ends.
+ * `formatting` is set while a FORMAT writes or verifies it,
  * matching `mdv.formattingUnit`, and `formatVerifying` and `formatVerified`
  * follow that format's verify pass and catalog. The counts grow with each
  * track byte, so a rise shows activity. `generation` counts the cartridges
@@ -215,6 +220,7 @@ for (let ink = 0; ink < 16; ink += 1) {
  * @typedef {{
  *   generation: number,
  *   image: Uint8Array,
+ *   checksumBytes: Map<number, number>,
  *   byteOffset: number,
  *   inserted: boolean,
  *   name: string,
@@ -976,6 +982,7 @@ export function insertMdv(m, drive, bytes, name) {
     }
     const cart = emptyCartridge();
     cart.image = new Uint8Array(src);
+    microdriveRecoverChecksums(cart);
     cart.inserted = true;
     cart.name = name;
     microdriveChangeCartridge(m, drive, cart);
@@ -1175,6 +1182,7 @@ function emptyCartridge() {
     return {
         generation: 0,
         image: new Uint8Array(0),
+        checksumBytes: new Map(),
         byteOffset: 0,
         inserted: false,
         name: "",
@@ -2642,6 +2650,7 @@ function microdriveStartFormat(m, unit) {
     microdriveEndFormat(m);
     const cartridge = m.mdv.cartridges[unit];
     m.mdv.formattingUnit = unit;
+    cartridge.checksumBytes.clear();
     cartridge.formatting = true;
     cartridge.formatVerifying = false;
     cartridge.formatVerified = false;
@@ -2701,7 +2710,7 @@ function microdriveReadTrackByte(m, addr) {
     if (offset >= cartridge.image.length) {
         offset -= cartridge.image.length;
     }
-    const value = cartridge.image[offset];
+    const value = cartridge.checksumBytes.get(offset) ?? cartridge.image[offset];
     m.mdv.readingMask |= 1 << unit;
     cartridge.readCount += 1;
     m.mdv.latchedTracks |= trackBit;
@@ -2859,32 +2868,100 @@ function microdriveOffsetIsGap(cartridge, byteOffset) {
  */
 function microdriveTapeIsErased(cartridge, byteOffset) {
     const sectorBase = byteOffset - byteOffset % qlaySectorSize;
-    if (cartridge.image[sectorBase + qlaySectorHeaderOffset] === qlaySectorHeaderFlag) {
+    const header = sectorBase + qlaySectorHeaderOffset;
+    if (cartridge.image[header] === qlaySectorHeaderFlag) {
         return false;
     }
     if (cartridge.formatting) {
         return true;
     }
-    return !microdriveHeaderChecksumMatches(cartridge, sectorBase);
+    const checksum = sectorBase + qlaySectorHeaderChecksumOffset;
+    const stored = cartridge.image[checksum] | (cartridge.image[checksum + 1] << 8);
+    return microdriveChecksum(cartridge.image, header, checksum) !== stored;
 }
 
 /**
- * Whether the 14-byte sector header at `sectorBase` matches the checksum
- * stored after it. The sum starts at `$0F0F`, the same seed QDOS uses.
+ * QLAY images can have stale checksums even on the map itself. Use the
+ * medium name and random number to recognize headers independently. For
+ * blocks, also check the file and block numbers against the sector map.
+ * Free sectors can still hold deleted files, and some images use `$80`
+ * instead of `$F8` in the map block header.
  *
  * @param {MicrodriveCartridge} cartridge
- * @param {number} sectorBase
- * @returns {boolean}
  */
-function microdriveHeaderChecksumMatches(cartridge, sectorBase) {
-    const header = sectorBase + qlaySectorHeaderOffset;
-    let sum = qlayChecksumSeed;
-    for (let i = 0; i < qlaySectorHeaderSize; i += 1) {
-        sum = (sum + cartridge.image[header + i]) & 0xFFFF;
+function microdriveRecoverChecksums(cartridge) {
+    const image = cartridge.image;
+    const map = microdriveMapSector(cartridge);
+    if (map < 0 || image[map + qlayDataOffset] !== qlayMapFileId || image[map + qlayDataOffset + 1] !== 0) {
+        return;
     }
-    const storedLow = cartridge.image[sectorBase + qlaySectorHeaderChecksumOffset];
-    const storedHigh = cartridge.image[sectorBase + qlaySectorHeaderChecksumOffset + 1];
-    return sum === (storedLow | (storedHigh << 8));
+    for (let base = 0; base < image.length; base += qlaySectorSize) {
+        const header = base + qlaySectorHeaderOffset;
+        const sector = image[header + 1];
+        if (image[header] !== qlaySectorHeaderFlag || sector >= qlayMapEntries) {
+            continue;
+        }
+        const entry = map + qlayDataOffset + sector * 2;
+        const file = image[entry];
+        // Both $FE and $FF mark bad sectors.
+        if (file > qlayFreeFileId) {
+            continue;
+        }
+        let sameMedium = true;
+        for (let i = 2; i < qlaySectorHeaderSize; i += 1) {
+            if (image[header + i] !== image[map + qlaySectorHeaderOffset + i]) {
+                sameMedium = false;
+                break;
+            }
+        }
+        if (!sameMedium) {
+            continue;
+        }
+        microdriveCheckRecord(cartridge, header, base + qlaySectorHeaderChecksumOffset);
+        const block = base + qlayBlockHeaderOffset;
+        if (file === qlayFreeFileId || image[block + 1] !== image[entry + 1]) {
+            continue;
+        }
+        const alternateMap = base === map && image[block] === qlayAlternateMapFileId;
+        if (image[block] !== file && !alternateMap) {
+            continue;
+        }
+        microdriveCheckRecord(cartridge, block, base + qlayBlockChecksumOffset);
+        microdriveCheckRecord(cartridge, base + qlayDataOffset, base + qlayDataChecksumOffset);
+    }
+}
+
+/**
+ * Supply a corrected little-endian checksum only for an imported record.
+ * Subsequent guest writes replace these bytes just like ordinary tape bytes.
+ *
+ * @param {MicrodriveCartridge} cartridge
+ * @param {number} start
+ * @param {number} end
+ */
+function microdriveCheckRecord(cartridge, start, end) {
+    const image = cartridge.image;
+    const sum = microdriveChecksum(image, start, end);
+    if (sum !== (image[end] | (image[end + 1] << 8))) {
+        cartridge.checksumBytes.set(end, sum & 0xFF);
+        cartridge.checksumBytes.set(end + 1, sum >> 8);
+    }
+}
+
+/**
+ * QDOS sums the bytes from `start` up to the checksum at `end`, seeded with `$0F0F`.
+ *
+ * @param {Uint8Array} image
+ * @param {number} start
+ * @param {number} end
+ * @returns {number}
+ */
+function microdriveChecksum(image, start, end) {
+    let sum = qlayChecksumSeed;
+    for (let i = start; i < end; i += 1) {
+        sum += image[i];
+    }
+    return sum & 0xFFFF;
 }
 
 /**
@@ -2918,6 +2995,7 @@ function microdriveOffsetIsPreamble(cartridge, byteOffset) {
  * @param {number} value
  */
 function microdriveWriteImageByte(cartridge, offset, value) {
+    cartridge.checksumBytes.delete(offset);
     cartridge.image[offset] = value;
     cartridge.modified = true;
 }
@@ -2948,7 +3026,8 @@ function microdriveMapSector(cartridge) {
     const sectorCount = Math.floor(cartridge.image.length / qlaySectorSize);
     for (let physical = 0; physical < sectorCount; physical += 1) {
         const base = physical * qlaySectorSize;
-        if (cartridge.image[base + qlaySectorHeaderOffset + 1] === 0) {
+        const header = base + qlaySectorHeaderOffset;
+        if (cartridge.image[header] === qlaySectorHeaderFlag && cartridge.image[header + 1] === 0) {
             return base;
         }
     }
