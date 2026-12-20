@@ -99,6 +99,9 @@ const microdriveMaxImageBytes = 2 * 1024 * 1024;
 const microdriveHeaderGapEndOffset = 6;
 const qlaySectorHeaderOffset = 12;
 const qlaySectorHeaderFlag = 0xFF;
+const qlaySectorHeaderSize = 14;
+const qlaySectorHeaderChecksumOffset = 26;
+const qlayChecksumSeed = 0x0F0F;
 const qlayBlockPreambleOffset = 28;
 const qlayBlockGapEndOffset = 34;
 const qlayBlockHeaderOffset = 40;
@@ -2842,16 +2845,46 @@ function microdriveOffsetIsGap(cartridge, byteOffset) {
 }
 
 /**
- * Whether the sector under `byteOffset` has no header flag byte: never
- * written, as on a blank cartridge, or cleared by the erase head or as a bad
- * sector. Erased tape carries no signal, so it reads as one long gap.
+ * Whether the sector under `byteOffset` carries no flux. A `$FF` header flag
+ * is a written record. A missing flag is erased tape while this cartridge is
+ * being formatted. Otherwise a header checksum that still matches the header
+ * bytes means the record was written with that flag, and the normal gap and
+ * preamble windows apply so the ROM can reject the header and keep scanning.
+ * A blank sector stores no checksum, and FORMAT clears a bad sector's flag
+ * without updating its checksum, so both stay one gap.
  *
  * @param {MicrodriveCartridge} cartridge
  * @param {number} byteOffset
  * @returns {boolean}
  */
 function microdriveTapeIsErased(cartridge, byteOffset) {
-    return cartridge.image[byteOffset - byteOffset % qlaySectorSize + qlaySectorHeaderOffset] !== qlaySectorHeaderFlag;
+    const sectorBase = byteOffset - byteOffset % qlaySectorSize;
+    if (cartridge.image[sectorBase + qlaySectorHeaderOffset] === qlaySectorHeaderFlag) {
+        return false;
+    }
+    if (cartridge.formatting) {
+        return true;
+    }
+    return !microdriveHeaderChecksumMatches(cartridge, sectorBase);
+}
+
+/**
+ * Whether the 14-byte sector header at `sectorBase` matches the checksum
+ * stored after it. The sum starts at `$0F0F`, the same seed QDOS uses.
+ *
+ * @param {MicrodriveCartridge} cartridge
+ * @param {number} sectorBase
+ * @returns {boolean}
+ */
+function microdriveHeaderChecksumMatches(cartridge, sectorBase) {
+    const header = sectorBase + qlaySectorHeaderOffset;
+    let sum = qlayChecksumSeed;
+    for (let i = 0; i < qlaySectorHeaderSize; i += 1) {
+        sum = (sum + cartridge.image[header + i]) & 0xFFFF;
+    }
+    const storedLow = cartridge.image[sectorBase + qlaySectorHeaderChecksumOffset];
+    const storedHigh = cartridge.image[sectorBase + qlaySectorHeaderChecksumOffset + 1];
+    return sum === (storedLow | (storedHigh << 8));
 }
 
 /**
