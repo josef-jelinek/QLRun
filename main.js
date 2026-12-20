@@ -12,6 +12,8 @@ import * as screen from "./screen.js";
 import * as serial from "./serial.js";
 import * as sound from "./sound.js";
 
+/** YYMM followed by the release number, starting at zero each month. */
+const version = "2612.0";
 const statsWindowMs = 1000;
 const carryFloorMs = -80;
 const activityHoldMs = 50;
@@ -142,6 +144,7 @@ const urlParamDefaults = {
  */
 
 const ui = {
+    brandVersion:     /** @type {HTMLElement} */       (document.getElementById("brand-version")),
     chipVideoMain:    /** @type {HTMLElement} */       (document.getElementById("chip-video-main")),
     chipVideoSub:     /** @type {HTMLElement} */       (document.getElementById("chip-video-sub")),
     chipRamMain:      /** @type {HTMLElement} */       (document.getElementById("chip-ram-main")),
@@ -350,6 +353,8 @@ ui.pal.checked = !ntscOn;
 machine.setNtsc(ql, ntscOn);
 let frameMs = 1000 / machine.frameHz(ql);
 
+ui.brandVersion.textContent = version;
+document.title = "QLRun " + version;
 applySwitchParam(ui.keyboardToggle, "keyboard");
 applySwitchParam(ui.crt, "crt");
 switch (query.get("qsound") ?? "") {
