@@ -1,4 +1,5 @@
 import * as cpu from "./cpu.js";
+import * as folder from "./folder.js";
 
 const sectorSize = 512;
 const fileHeaderSize = 64;
@@ -39,9 +40,14 @@ const flpOpcodeBase = 0xAAA6;
 const driverEntryCount = 5;
 const driverLinkSize = 38;
 const qdosFileLength = 0;
+const qdosFileAccess = 4;
 const qdosFileType = 5;
+const qdosFileData = 6;
+const qdosFileExtra = 10;
 const qdosFileName = 14;
 const qdosFileUpdate = 52;
+const folderFlushDelayMs = 200;
+const folderRootId = 1;
 const fileVersion = 0x38;
 const fileIdOffset = 0x3A;
 const fileBackupDate = 0x3C;
@@ -163,7 +169,61 @@ let opcodeHooksReady = false;
  * A floppy's `fileMap` takes a file id and block number, packed as
  * `id << flpFileMapBlockBits | block`, to the block's first logical sector.
  * `chainCuts` counts hard disk cluster chains cut short, which sends every
- * channel's cursor back to its file's first cluster.
+ * channel's cursor back to its file's first cluster. `folder` is a host
+ * directory standing in for a QLWA image, or null when `image` is a real one.
+ *
+ * One file or directory in that host folder. Its bytes, including the 64-byte
+ * header, live in the drive image at `base` for `capacity` bytes. `length` is
+ * the QDOS stored length. `name` is the host component.
+ *
+ * @typedef {{
+ *   id: number,
+ *   parentId: number,
+ *   entry: number,
+ *   name: string,
+ *   isDirectory: boolean,
+ *   listed: boolean,
+ *   hiddenEntries: boolean,
+ *   onDisk: boolean,
+ *   dirty: boolean,
+ *   seenPass: number,
+ *   readPass: number,
+ *   base: number,
+ *   capacity: number,
+ *   length: number,
+ *   mtimeMs: number,
+ *   headerMeta: import("./folder.js").MetaFields | undefined,
+ * }} FolderNode
+ *
+ * A host change that still has to be written: remove a path, make a directory,
+ * or move `path` to `to`.
+ *
+ * @typedef {{op: string, path: string, to: string}} FolderJob
+ *
+ * `block` holds the host request for the current driver call. Retries share
+ * a `pass` so they only fetch each directory or file once. The `journal`
+ * runs before dirty file bytes and QL.META.
+ *
+ * @typedef {{
+ *   store: import("./folder.js").HostStore,
+ *   nodes: Map<number, FolderNode>,
+ *   nextId: number,
+ *   used: number,
+ *   meta: import("./folder.js").MetaText,
+ *   metaBefore: Map<string, import("./folder.js").MetaFields | undefined>,
+ *   metaSeen: boolean,
+ *   metaMtimeMs: number,
+ *   block: {kind: "read" | "list", node: FolderNode} | {kind: "flush"} | null,
+ *   waitingCpu: Cpu | null,
+ *   fail: number,
+ *   journal: FolderJob[],
+ *   timer: number,
+ *   flushing: boolean,
+ *   writeError: string | null,
+ *   flushWait: (function(string | null): void)[],
+ *   medium: Uint8Array,
+ *   pass: number,
+ * }} FolderDrive
  *
  * @typedef {{
  *   floppy: boolean,
@@ -191,6 +251,7 @@ let opcodeHooksReady = false;
  *   fatSectors: number,
  *   rootLength: number,
  *   fileMap: Map<number, number>,
+ *   folder: FolderDrive | null,
  * }} State
  */
 
@@ -232,23 +293,45 @@ export function executeOpcode(disks, c, bus, opcode) {
     if (opcode >= flpOpcodeBase) {
         state = disks.flp;
     }
-    switch (opcode - state.opcodeBase) {
-    case 0:
-        driverIo(state, c, bus);
-        return;
-    case 1:
-        c.reg[0] = openChannel(state, c, bus);
-        break;
-    case 2:
-        driverClose(state, c, bus);
-        return;
-    case 3:
-        break;
-    case 4:
-        c.reg[0] = qerrNi;
-        break;
-    default:
-        return;
+    const drive = state.folder;
+    const savedD0 = c.reg[0];
+    // A folder operation may need several directories and then a file.
+    // Retry the same call after each reply, even for synchronous stores.
+    for (;;) {
+        if (drive !== null && drive.fail !== 0) {
+            c.reg[0] = drive.fail;
+            drive.fail = 0;
+            break;
+        }
+        switch (opcode - state.opcodeBase) {
+        case 0:
+            driverIo(state, c, bus);
+            break;
+        case 1:
+            c.reg[0] = openChannel(state, c, bus);
+            break;
+        case 2:
+            driverClose(state, c, bus);
+            break;
+        case 3:
+            break;
+        case 4:
+            c.reg[0] = qerrNi;
+            break;
+        default:
+            return;
+        }
+        if (drive === null || drive.block === null) {
+            break;
+        }
+        c.reg[0] = savedD0;
+        satisfyFolderBlock(state, drive, c);
+        if (c.hostWait) {
+            return;
+        }
+    }
+    if (drive !== null) {
+        drive.pass += 1;
     }
     returnFromDriver(c, bus);
 }
@@ -293,6 +376,10 @@ export function prepareReset(disks, mem) {
         cpu.writePointerWord(mem, disks.romInitAddr, romInitOpcode);
     }
     for (const state of [disks.win, disks.flp]) {
+        if (state.folder !== null) {
+            cancelFolderWait(state.folder);
+            flushFolder(state, function () {});
+        }
         state.channels.clear();
         state.driverReady = false;
         for (let i = 0; i < driverEntryCount; i += 1) {
@@ -433,6 +520,7 @@ export function insert(state, bytes, name) {
  * @param {string} name
  */
 function mount(state, image, name) {
+    discardFolder(state);
     state.image = image;
     state.name = name;
     state.inserted = true;
@@ -449,7 +537,7 @@ function mount(state, image, name) {
  * @returns {{name: string, bytes: Uint8Array} | null}
  */
 export function save(state) {
-    if (!state.inserted) {
+    if (!state.inserted || state.folder !== null) {
         return null;
     }
     state.modified = false;
@@ -462,6 +550,7 @@ export function save(state) {
  * @param {State} state
  */
 export function eject(state) {
+    discardFolder(state);
     state.image = new Uint8Array(0);
     state.name = "";
     state.inserted = false;
@@ -516,6 +605,7 @@ function createDrive(floppy, driver, trampolineAddr, opcodeBase) {
         fatSectors: 0,
         rootLength: 0,
         fileMap: new Map(),
+        folder: null,
     };
     return state;
 }
@@ -626,7 +716,7 @@ function openChannel(state, c, bus) {
     if (pdb < cpu.qdosUserRamBase || pdb + qdosPdbDriveNumberOffset >= bus.mem.length || bus.mem[pdb + qdosPdbDriveNumberOffset] !== 1) {
         return qerrNf;
     }
-    const name = readQdosName(bus.mem, data + channelNameOffset, maxNameLength);
+    let name = readQdosName(bus.mem, data + channelNameOffset, maxNameLength);
     let key = cpu.asI8(bus.mem[channelBase + qdosChannelAccessOffset]);
     if (name === "" && (key === openOld || key === openShare)) {
         key = openDirectory;
@@ -637,41 +727,63 @@ function openChannel(state, c, bus) {
     if (name === "" && (key === openNew || key === openOverwrite)) {
         return qerrBn;
     }
-    let file = null;
-    if (key === openDirectory) {
-        // As in SMSQ/E, the channel then names the directory actually opened.
-        file = openedDirectory(state, name);
-        let nameLength = 0;
-        const header = fileHeader(state, file);
-        if (header >= 0) {
-            nameLength = readHeaderName(state.image, header).length;
-        }
-        bus.beforeMemoryWrite(data + channelNameOffset, 2);
-        cpu.writePointerWord(bus.mem, data + channelNameOffset, nameLength);
-    } else {
-        file = findFile(state, name, false);
+    if (key === openDirectory && name.endsWith("_")) {
+        name = name.slice(0, -1);
     }
+    const drive = state.folder;
+    const result = findFile(state, name, key === openDirectory);
+    if (drive !== null && drive.block !== null) {
+        return 0;
+    }
+    let file = result.file;
     if (key === openDelete) {
         return deleteFile(state, file);
     }
     if (file !== null && key === openNew) {
         return qerrEx;
     }
-    if (file === null && key >= openNew && key !== openDirectory) {
-        file = createFile(state, name, bus.readHwLongClock());
-        if (file === null) {
-            return qerrDf;
+    if (key === openDirectory) {
+        file = file ?? result.parent;
+    } else if (file === null) {
+        if (key !== openNew && key !== openOverwrite) {
+            return qerrNf;
         }
-    }
-    if (file === null) {
-        return qerrNf;
+        const created = createFile(state, result.parent, name, bus.readHwLongClock());
+        if (typeof created === "number") {
+            return created;
+        }
+        file = created;
     }
     const header = fileHeader(state, file);
     const isDirectory = file.entry < 0 || (header >= 0 && state.image[header + qdosFileType] === directoryType);
+    if (key === openDirectory) {
+        // As in SMSQ/E, the channel then names the directory actually opened.
+        if (folderBlockIfStale(state, file.file)) {
+            return 0;
+        }
+        let nameLength = 0;
+        if (header >= 0) {
+            nameLength = Math.min(cpu.readPointerWord(state.image, header + qdosFileName), maxNameLength);
+        }
+        bus.beforeMemoryWrite(data + channelNameOffset, 2);
+        cpu.writePointerWord(bus.mem, data + channelNameOffset, nameLength);
+    }
     let updated = -1;
     if (key === openOverwrite && !isDirectory) {
         truncateFile(state, file, fileHeaderSize);
         updated = bus.readHwLongClock();
+    } else if (drive !== null && !isDirectory) {
+        const node = drive.nodes.get(file.file);
+        if (node === undefined) {
+            return qerrNf;
+        }
+        if (!node.dirty && node.readPass !== drive.pass && !folderNodeOpen(state, node.id)) {
+            if (node.length - fileHeaderSize > folder.maxFileBytes) {
+                return qerrOv;
+            }
+            drive.block = {kind: "read", node};
+            return 0;
+        }
     }
     const channel = {
         file,
@@ -707,14 +819,20 @@ function openChannel(state, c, bus) {
 function driverClose(state, c, bus) {
     const channelBase = c.reg[8] & qdosChannelMask;
     const channel = state.channels.get(channelBase);
-    state.channels.delete(channelBase);
     if (channel !== undefined && channel.updated !== -1) {
         const header = fileHeader(state, channel.file);
         if (header >= 0) {
             cpu.writePointerLong(state.image, header + qdosFileUpdate, channel.updated);
-            markModified(state);
+            markHeaderModified(state, header);
         }
+        channel.updated = -1;
     }
+    const drive = state.folder;
+    if (drive !== null && channel !== undefined && (drive.flushing || folderHostWorkLeft(drive))) {
+        drive.block = {kind: "flush"};
+        return;
+    }
+    state.channels.delete(channelBase);
     const data = channelBase + channelDataOffset;
     bus.beforeMemoryWrite(data, channelDataSize);
     cpu.writePointerWord(bus.mem, data + channelOpenOffset, 0);
@@ -746,7 +864,6 @@ function driverClose(state, c, bus) {
     if (releaseHeap !== 0) {
         cpu.callSubroutine(c, bus, releaseHeap, guestCallShortLimit);
     }
-    returnFromDriver(c, bus);
 }
 
 /**
@@ -763,7 +880,6 @@ function driverIo(state, c, bus) {
     const channel = state.channels.get(channelBase);
     if (channel === undefined) {
         c.reg[0] = qerrNo;
-        returnFromDriver(c, bus);
         return;
     }
     const op = cpu.asI8(c.reg[0] & 0xFF);
@@ -875,6 +991,9 @@ function driverIo(state, c, bus) {
         c.reg[0] = qerrBp;
         break;
     }
+    if (state.folder !== null && state.folder.block !== null) {
+        return;
+    }
     const data = channelBase + channelDataOffset;
     bus.beforeMemoryWrite(data, channelDataSize);
     cpu.writePointerLong(bus.mem, data + channelPositionOffset, channel.position);
@@ -882,7 +1001,6 @@ function driverIo(state, c, bus) {
     // FS.MKDIR and FS.RENAME can change what the channel holds.
     cpu.writePointerWord(bus.mem, data + channelDirectoryOffset, Number(channel.isDirectory));
     cpu.writePointerLong(bus.mem, data + channelFileIdOffset, channel.file.file);
-    returnFromDriver(c, bus);
 }
 
 /**
@@ -920,10 +1038,17 @@ function renameFile(state, channel, c, bus) {
         return qerrBn;
     }
     const name = given.slice(drive.length);
-    if (findFile(state, name, false) !== null) {
+    const {file, parent: target} = findFile(state, name, false);
+    if (file !== null) {
         return qerrEx;
     }
-    const target = findParentDirectory(state, name);
+    if (state.folder !== null && state.folder.block !== null) {
+        return 0;
+    }
+    const local = folderLocalName(state, target, name);
+    if (typeof local === "number") {
+        return local;
+    }
     const old = channel.file;
     if (target.file !== old.parent) {
         const moved = moveEntry(state, old, target);
@@ -937,6 +1062,7 @@ function renameFile(state, channel, c, bus) {
         }
     }
     writeHeaderName(state.image, fileHeader(state, channel.file), name);
+    moveFolderNode(state, channel.file, local);
     markModified(state);
     return 0;
 }
@@ -963,7 +1089,10 @@ function makeDirectory(state, channel) {
         return qerrIu;
     }
     const name = readHeaderName(state.image, header);
-    const parent = findParentDirectory(state, name);
+    const {parent} = findFile(state, name, true);
+    if (state.folder !== null && state.folder.block !== null) {
+        return 0;
+    }
     if (parent.file !== channel.file.parent) {
         return qerrBm;
     }
@@ -973,26 +1102,55 @@ function makeDirectory(state, channel) {
     const cursor = {cluster: parent.file, index: 0};
     for (let entry = 1; entry < entries; entry += 1) {
         const entryHeader = directoryHeader(state, parent, entry, cursor);
-        if (
-            entryHeader < 0 ||
-            cpu.readPointerLong(state.image, entryHeader + qdosFileLength) === 0 ||
-            !readHeaderName(state.image, entryHeader).toUpperCase().startsWith(prefix)
-        ) {
+        if (entryHeader < 0 || cpu.readPointerLong(state.image, entryHeader + qdosFileLength) === 0) {
+            continue;
+        }
+        const childName = readHeaderName(state.image, entryHeader);
+        if (!childName.toUpperCase().startsWith(prefix)) {
             continue;
         }
         const file = {parent: parent.file, file: directoryEntryId(state, parent, entry, entryHeader), entry};
         if (fileIsOpen(state, file)) {
             return qerrIu;
         }
-        moving.push(file);
+        // The browser moves individual files by copying their contents.
+        if (state.folder !== null) {
+            if (state.image[entryHeader + qdosFileType] === directoryType) {
+                return qerrNi;
+            }
+            if (storedFileLength(state, file) - fileHeaderSize > folder.maxFileBytes) {
+                return qerrOv;
+            }
+        }
+        const local = folderLocalName(state, channel.file, childName);
+        if (typeof local === "number") {
+            return local;
+        }
+        moving.push({file, local});
+    }
+    const drive = state.folder;
+    if (drive !== null) {
+        const node = drive.nodes.get(channel.file.file);
+        if (node === undefined) {
+            return qerrNf;
+        }
+        const path = folderHostPath(state, node);
+        node.isDirectory = true;
+        node.listed = true;
+        node.dirty = false;
+        drive.journal.push({op: "remove", path, to: ""});
+        drive.journal.push({op: "mkdir", path, to: ""});
+        editFolderMeta(drive, path, undefined);
     }
     state.image[header + qdosFileType] = directoryType;
     channel.isDirectory = true;
     markModified(state);
-    for (const file of moving) {
-        if (moveEntry(state, file, channel.file) === null) {
+    for (const {file, local} of moving) {
+        const moved = moveEntry(state, file, channel.file);
+        if (moved === null) {
             return qerrDf;
         }
+        moveFolderNode(state, moved, local);
     }
     channel.eof = storedFileLength(state, channel.file);
     return 0;
@@ -1014,8 +1172,7 @@ function moveEntry(state, file, target) {
     if (oldHeader < 0) {
         return null;
     }
-    const oldLength = storedFileLength(state, target);
-    const entry = freeDirectoryEntry(state, target, Math.floor(oldLength / fileHeaderSize));
+    const entry = freeDirectoryEntry(state, target);
     let fileId = file.file;
     if (state.floppy) {
         if (target.entry < 0) {
@@ -1034,14 +1191,7 @@ function moveEntry(state, file, target) {
             return null;
         }
     }
-    const newLength = Math.max(oldLength, (entry + 1) * fileHeaderSize);
-    if (newLength > oldLength) {
-        if (!ensureFileCapacity(state, target, newLength)) {
-            return null;
-        }
-        setStoredLength(state, target, newLength);
-    }
-    const newHeader = directoryHeader(state, target, entry, null);
+    const newHeader = reserveDirectoryHeader(state, target, entry);
     if (newHeader < 0 || (fileId !== file.file && !retagFloppyFile(state, file.file, fileId))) {
         return null;
     }
@@ -1228,123 +1378,124 @@ function fixLogical(trackMap, doubleDensity) {
 }
 
 /**
- * The directory a directory open of `name` reaches in SMSQ/E: the one named,
- * also with a trailing `_`, or else the deepest one whose name and `_` start
- * `name`, or the root.
+ * Find an exact match and, on a miss, the deepest directory whose NAME_
+ * prefix the name carries. Creation and rename use that directory.
  *
  * @param {State} state
- * @param {string} name
- * @returns {FileId}
- */
-function openedDirectory(state, name) {
-    let wanted = name;
-    if (wanted.endsWith("_")) {
-        wanted = wanted.slice(0, -1);
-    }
-    const named = findFile(state, wanted, true);
-    if (named !== null) {
-        return named;
-    }
-    return findParentDirectory(state, wanted);
-}
-
-/**
- * Find a file, or only a directory with `directory`, by its full name. An
- * empty name is the root directory.
- *
- * @param {State} state
- * @param {string} name
- * @param {boolean} directory
- * @returns {FileId | null}
- */
-function findFile(state, name, directory) {
-    const root = {parent: 0, file: state.rootFile, entry: -1};
-    if (name === "") {
-        if (directory) {
-            return root;
-        }
-        return null;
-    }
-    return findInDirectory(state, root, name.toUpperCase(), directory, new Set());
-}
-
-/**
- * Find `name` in `directory`, descending into subdirectories whose name plus
- * `_` starts it; `seen` stops loops through a damaged directory tree.
- *
- * @param {State} state
- * @param {FileId} directory
  * @param {string} name
  * @param {boolean} directoriesOnly
- * @param {Set<number>} seen
- * @returns {FileId | null}
+ * @returns {{file: FileId | null, parent: FileId}}
  */
-function findInDirectory(state, directory, name, directoriesOnly, seen) {
-    if (seen.has(directory.file)) {
-        return null;
-    }
-    seen.add(directory.file);
-    const entries = Math.floor(storedFileLength(state, directory) / fileHeaderSize);
-    const cursor = {cluster: directory.file, index: 0};
-    for (let entry = 1; entry < entries; entry += 1) {
-        const header = directoryHeader(state, directory, entry, cursor);
-        if (header < 0 || cpu.readPointerLong(state.image, header + qdosFileLength) === 0) {
-            continue;
+function findFile(state, name, directoriesOnly) {
+    const root = {parent: 0, file: state.rootFile, entry: -1};
+    const wanted = name.toUpperCase();
+    let parent = root;
+    let longest = 0;
+    const seen = new Set();
+    /**
+     * Follow matching prefixes only. Stop loops through damaged directory trees.
+     *
+     * @param {FileId} directory
+     * @returns {FileId | null}
+     */
+    function search(directory) {
+        if (seen.has(directory.file) || folderBlockIfStale(state, directory.file)) {
+            return null;
         }
-        const entryName = readHeaderName(state.image, header).toUpperCase();
-        const isDirectory = state.image[header + qdosFileType] === directoryType;
-        const file = {parent: directory.file, file: directoryEntryId(state, directory, entry, header), entry};
-        if (entryName === name && (!directoriesOnly || isDirectory)) {
-            return file;
-        }
-        if (isDirectory && name.startsWith(entryName + "_")) {
-            const found = findInDirectory(state, file, name, directoriesOnly, seen);
-            if (found !== null) {
+        seen.add(directory.file);
+        const entries = Math.floor(storedFileLength(state, directory) / fileHeaderSize);
+        const cursor = {cluster: directory.file, index: 0};
+        for (let entry = 1; entry < entries; entry += 1) {
+            const header = directoryHeader(state, directory, entry, cursor);
+            if (header < 0 || cpu.readPointerLong(state.image, header + qdosFileLength) === 0) {
+                continue;
+            }
+            const isDirectory = state.image[header + qdosFileType] === directoryType;
+            if (directoriesOnly && !isDirectory) {
+                continue;
+            }
+            const entryName = readHeaderName(state.image, header).toUpperCase();
+            if (entryName !== wanted && !(isDirectory && wanted.startsWith(entryName + "_"))) {
+                continue;
+            }
+            const file = {parent: directory.file, file: directoryEntryId(state, directory, entry, header), entry};
+            if (entryName === wanted) {
+                return file;
+            }
+            if (entryName.length > longest) {
+                parent = file;
+                longest = entryName.length;
+            }
+            const found = search(file);
+            if (found !== null || (state.folder !== null && state.folder.block !== null)) {
                 return found;
             }
         }
+        return null;
     }
-    return null;
+    let file = null;
+    if (wanted !== "") {
+        file = search(root);
+    }
+    return {file, parent};
 }
 
 /**
- * Create an empty file of one cluster, with its header in the directory its
- * name belongs to; a floppy has its own way. Null when the drive is full.
+ * Create an empty file in its parent directory. WIN1 uses a cluster or a
+ * host node as the file id. Floppy ids depend on the directory slot.
  *
  * @param {State} state
+ * @param {FileId} parent
  * @param {string} name
  * @param {number} now
- * @returns {FileId | null}
+ * @returns {FileId | number}
  */
-function createFile(state, name, now) {
+function createFile(state, parent, name, now) {
     if (state.floppy) {
-        return createFloppyFile(state, name, now);
+        return createFloppyFile(state, parent, name, now) ?? qerrDf;
     }
-    const parent = findParentDirectory(state, name);
-    const allocated = allocateCluster(state);
-    if (allocated < 0) {
-        return null;
-    }
-    const entries = Math.floor(storedFileLength(state, parent) / fileHeaderSize);
-    const entry = freeDirectoryEntry(state, parent, entries);
-    if (entry >= entries) {
-        const newLength = (entry + 1) * fileHeaderSize;
-        if (!ensureFileCapacity(state, parent, newLength)) {
-            releaseChain(state, allocated);
-            return null;
+    const drive = state.folder;
+    const entry = freeDirectoryEntry(state, parent);
+    let id;
+    let data;
+    if (drive === null) {
+        id = allocateCluster(state);
+        if (id < 0) {
+            return qerrDf;
         }
-        setStoredLength(state, parent, newLength);
+        data = clusterSectorOffset(state, id, 0);
+    } else {
+        const local = folderLocalName(state, parent, name);
+        if (typeof local === "number") {
+            return local;
+        }
+        id = drive.nextId;
+        if (id > 0xFFFF) {
+            return qerrDf;
+        }
+        const node = blankFolderNode(id, parent.file, local, false);
+        if (!growFolderNode(state, node, fileHeaderSize)) {
+            return qerrDf;
+        }
+        node.entry = entry;
+        node.dirty = true;
+        drive.nodes.set(id, node);
+        drive.nextId += 1;
+        data = node.base;
     }
-    const header = directoryHeader(state, parent, entry, null);
-    const data = clusterSectorOffset(state, allocated, 0);
+    const header = reserveDirectoryHeader(state, parent, entry);
     if (header < 0 || data < 0) {
-        releaseChain(state, allocated);
-        return null;
+        if (drive === null) {
+            releaseChain(state, id);
+        } else {
+            drive.nodes.delete(id);
+        }
+        return qerrDf;
     }
     writeNewFileHeader(state, header, data, name, now);
-    cpu.writePointerWord(state.image, header + fileIdOffset, allocated);
-    markModified(state);
-    return {parent: parent.file, file: allocated, entry};
+    cpu.writePointerWord(state.image, header + fileIdOffset, id);
+    markHeaderModified(state, header);
+    return {parent: parent.file, file: id, entry};
 }
 
 /**
@@ -1359,6 +1510,9 @@ function deleteFile(state, file) {
     if (file === null || file.entry < 0) {
         return qerrNf;
     }
+    if (folderBlockIfStale(state, file.file)) {
+        return 0;
+    }
     const header = fileHeader(state, file);
     if (
         header < 0 ||
@@ -1367,7 +1521,16 @@ function deleteFile(state, file) {
     ) {
         return qerrIu;
     }
-    if (state.floppy) {
+    if (state.folder !== null) {
+        const node = state.folder.nodes.get(file.file);
+        if (node === undefined) {
+            return qerrBm;
+        }
+        const path = folderHostPath(state, node);
+        state.folder.nodes.delete(node.id);
+        editFolderMeta(state.folder, path, undefined);
+        state.folder.journal.push({op: "remove", path, to: ""});
+    } else if (state.floppy) {
         if (!releaseFloppyBlocks(state, file.file, 0)) {
             return qerrBm;
         }
@@ -1404,6 +1567,9 @@ function fileIsOpen(state, file) {
  * @returns {boolean}
  */
 function directoryIsEmpty(state, directory) {
+    if (state.folder?.nodes.get(directory.file)?.hiddenEntries) {
+        return false;
+    }
     const entries = Math.floor(storedFileLength(state, directory) / fileHeaderSize);
     const cursor = {cluster: directory.file, index: 0};
     for (let entry = 1; entry < entries; entry += 1) {
@@ -1426,6 +1592,19 @@ function directoryIsEmpty(state, directory) {
  */
 function truncateFile(state, file, position) {
     const length = Math.max(position, fileHeaderSize);
+    if (state.folder !== null) {
+        const node = state.folder.nodes.get(file.file);
+        if (node === undefined) {
+            return qerrBm;
+        }
+        if (length < node.length) {
+            const end = node.base + Math.min(node.length, node.capacity);
+            state.image.fill(0, node.base + length, end);
+        }
+        node.dirty = !node.isDirectory;
+        setStoredLength(state, file, length);
+        return 0;
+    }
     if (state.floppy) {
         const tailBlock = Math.ceil(length / (state.sectorsPerBlock * sectorSize));
         if (!releaseFloppyBlocks(state, file.file, tailBlock)) {
@@ -1488,18 +1667,18 @@ function releaseChain(state, first) {
  * header are published, and released again when either cannot be.
  *
  * @param {State} state
+ * @param {FileId} parent
  * @param {string} name
  * @param {number} now
  * @returns {FileId | null}
  */
-function createFloppyFile(state, name, now) {
+function createFloppyFile(state, parent, name, now) {
     const blockBytes = state.sectorsPerBlock * sectorSize;
     if (blockBytes <= 0) {
         return null;
     }
-    const parent = findParentDirectory(state, name);
     const oldLength = storedFileLength(state, parent);
-    const entry = freeDirectoryEntry(state, parent, Math.floor(oldLength / fileHeaderSize));
+    const entry = freeDirectoryEntry(state, parent);
     let fileId = entry;
     let slot = -1;
     if (parent.entry >= 0) {
@@ -1548,57 +1727,6 @@ function createFloppyFile(state, name, now) {
     }
     markModified(state);
     return created;
-}
-
-/**
- * The deepest directory whose `NAME_` prefix the new file name carries.
- *
- * @param {State} state
- * @param {string} name
- * @returns {FileId}
- */
-function findParentDirectory(state, name) {
-    const folded = name.toUpperCase();
-    let best = {parent: 0, file: state.rootFile, entry: -1};
-    let bestLength = 0;
-    const stack = [best];
-    const seen = new Set();
-    while (stack.length > 0) {
-        const directory = stack.pop();
-        if (directory === undefined || seen.has(directory.file)) {
-            continue;
-        }
-        seen.add(directory.file);
-        const entries = Math.floor(storedFileLength(state, directory) / fileHeaderSize);
-        const cursor = {cluster: directory.file, index: 0};
-        for (let entry = 1; entry < entries; entry += 1) {
-            const header = directoryHeader(state, directory, entry, cursor);
-            if (
-                header < 0 ||
-                cpu.readPointerLong(state.image, header + qdosFileLength) === 0 ||
-                state.image[header + qdosFileType] !== directoryType
-            ) {
-                continue;
-            }
-            // Only a directory whose name runs into `name` can hold its
-            // parent, as each holds names that extend its own.
-            const dirName = readHeaderName(state.image, header);
-            if (!folded.startsWith(dirName.toUpperCase() + "_")) {
-                continue;
-            }
-            const file = {
-                parent: directory.file,
-                file: directoryEntryId(state, directory, entry, header),
-                entry,
-            };
-            stack.push(file);
-            if (dirName.length > bestLength) {
-                best = file;
-                bestLength = dirName.length;
-            }
-        }
-    }
-    return best;
 }
 
 /**
@@ -1817,6 +1945,12 @@ function writeFileBytes(state, channel, source, sourceOffset, count) {
         channel.eof = channel.position;
         setStoredLength(state, channel.file, channel.eof);
     }
+    if (state.folder !== null) {
+        const node = state.folder.nodes.get(channel.file.file);
+        if (node !== undefined) {
+            node.dirty = true;
+        }
+    }
     markModified(state);
     return status;
 }
@@ -1848,6 +1982,13 @@ function channelCursor(state, channel) {
  * @returns {boolean}
  */
 function ensureFileCapacity(state, file, byteLength) {
+    if (state.folder !== null) {
+        const node = state.folder.nodes.get(file.file);
+        if (node === undefined) {
+            return false;
+        }
+        return growFolderNode(state, node, byteLength);
+    }
     if (state.floppy) {
         return ensureFloppyCapacity(state, file, byteLength);
     }
@@ -1916,19 +2057,21 @@ function allocateCluster(state) {
  * @param {number} length
  */
 function setStoredLength(state, file, length) {
-    if (file.entry < 0) {
-        if (state.floppy) {
-            cpu.writePointerWord(state.image, flpRootDirSectorsOffset, Math.floor(length / sectorSize));
-            cpu.writePointerWord(state.image, flpRootDirBytesOffset, length % sectorSize);
-            state.rootLength = length;
-        } else {
-            cpu.writePointerLong(state.image, winRootLengthOffset, length);
-        }
-    } else {
+    const node = state.folder?.nodes.get(file.file);
+    if (node !== undefined) {
+        node.length = length;
+    }
+    if (file.entry >= 0) {
         const header = fileHeader(state, file);
         if (header >= 0) {
             cpu.writePointerLong(state.image, header + qdosFileLength, length);
         }
+    } else if (state.floppy) {
+        cpu.writePointerWord(state.image, flpRootDirSectorsOffset, Math.floor(length / sectorSize));
+        cpu.writePointerWord(state.image, flpRootDirBytesOffset, length % sectorSize);
+        state.rootLength = length;
+    } else if (state.folder === null) {
+        cpu.writePointerLong(state.image, winRootLengthOffset, length);
     }
     markModified(state);
 }
@@ -2138,14 +2281,21 @@ function mediumInfo(state, c, bus) {
         c.reg[0] = qerrBp;
         return;
     }
-    let nameOffset = winNameOffset;
-    if (state.floppy) {
-        nameOffset = flpMediumNameOffset;
+    let medium;
+    if (state.folder !== null) {
+        medium = state.folder.medium;
+        c.reg[1] = (maxReportedSectors << 16) | maxReportedSectors;
+    } else {
+        let offset = winNameOffset;
+        if (state.floppy) {
+            offset = flpMediumNameOffset;
+        }
+        medium = state.image.subarray(offset, offset + mediumNameSize);
+        const drive = info(state);
+        c.reg[1] = (drive.freeSectors << 16) | drive.totalSectors;
     }
-    const drive = info(state);
-    c.reg[1] = (drive.freeSectors << 16) | drive.totalSectors;
     bus.beforeMemoryWrite(address, mediumNameSize);
-    bus.mem.set(state.image.subarray(nameOffset, nameOffset + mediumNameSize), address);
+    bus.mem.set(medium, address);
     c.reg[9] = address + mediumNameSize;
 }
 
@@ -2164,6 +2314,8 @@ function mediumInfo(state, c, bus) {
  *   totalSectors: number,
  *   readCount: number,
  *   writeCount: number,
+ *   folder: boolean,
+ *   writeError: string | null,
  * }} DriveInfo
  */
 
@@ -2174,7 +2326,8 @@ function mediumInfo(state, c, bus) {
 export function info(state) {
     let free = 0;
     let total = 0;
-    if (state.inserted) {
+    const hosted = state.folder !== null;
+    if (state.inserted && !hosted) {
         free = Math.min(freeSectors(state), qdosMaxSectorCount);
         total = Math.min(state.totalSectors, qdosMaxSectorCount);
     }
@@ -2188,6 +2341,8 @@ export function info(state) {
         totalSectors: total,
         readCount: state.readCount,
         writeCount: state.writeCount,
+        folder: hosted,
+        writeError: state.folder?.writeError ?? null,
     };
 }
 
@@ -2241,6 +2396,13 @@ function fileLength(state, file) {
  * @returns {number}
  */
 function storedFileLength(state, file) {
+    if (state.folder !== null) {
+        const node = state.folder.nodes.get(file.file);
+        if (node === undefined) {
+            return 0;
+        }
+        return node.length;
+    }
     if (file.entry < 0) {
         if (state.floppy) {
             return state.rootLength;
@@ -2276,7 +2438,7 @@ function setFileHeader(state, channel, c, bus) {
     }
     state.image.set(bus.mem.subarray(address + 4, address + 14), header + 4);
     c.reg[1] = (c.reg[1] & ~0xFFFF) | 14;
-    markModified(state);
+    markHeaderModified(state, header);
 }
 
 /**
@@ -2317,7 +2479,7 @@ function fileDate(state, channel, c, bus) {
     }
     cpu.writePointerLong(state.image, header + offset, date);
     c.reg[1] = date;
-    markModified(state);
+    markHeaderModified(state, header);
 }
 
 /**
@@ -2350,7 +2512,7 @@ function fileVersionOp(state, channel, c) {
     }
     cpu.writePointerWord(state.image, header + fileVersion, version);
     c.reg[1] = cpu.asI16(version & 0xFFFF);
-    markModified(state);
+    markHeaderModified(state, header);
 }
 
 /**
@@ -2397,13 +2559,19 @@ function extendedInfo(state, c, bus) {
     writeQdosName(bus.mem, address + 22, state.driver, state.driver.length);
     bus.mem[address + 28] = 1;
     bus.mem[address + 29] = 0;
-    let allocationBytes = state.sectorsPerCluster * sectorSize;
-    if (state.floppy) {
-        allocationBytes = sectorSize;
+    let allocationBytes = sectorSize;
+    let total = maxReportedSectors;
+    let free = maxReportedSectors;
+    if (state.folder === null) {
+        total = state.totalSectors;
+        free = freeSectors(state);
+        if (!state.floppy) {
+            allocationBytes = state.sectorsPerCluster * sectorSize;
+        }
     }
     cpu.writePointerWord(bus.mem, address + 30, allocationBytes);
-    cpu.writePointerLong(bus.mem, address + 32, state.totalSectors / 2);
-    cpu.writePointerLong(bus.mem, address + 36, freeSectors(state) / 2);
+    cpu.writePointerLong(bus.mem, address + 32, total / 2);
+    cpu.writePointerLong(bus.mem, address + 36, free / 2);
     cpu.writePointerLong(bus.mem, address + 40, fileHeaderSize);
 }
 
@@ -2419,6 +2587,45 @@ function freeSectors(state) {
 }
 
 /**
+ * Record only the header the guest changed. Rebuilding QL.META from all
+ * cached headers could undo a host edit in a directory last read earlier.
+ *
+ * @param {State} state
+ * @param {number} header
+ */
+function markHeaderModified(state, header) {
+    markModified(state);
+    const drive = state.folder;
+    if (drive === null) {
+        return;
+    }
+    const image = state.image;
+    const node = drive.nodes.get(cpu.readPointerWord(image, header + fileIdOffset));
+    if (node === undefined || node.isDirectory) {
+        return;
+    }
+    const date = cpu.readPointerLong(image, header + qdosFileUpdate) | 0;
+    const backup = cpu.readPointerLong(image, header + fileBackupDate) | 0;
+    /** @type {import("./folder.js").MetaFields} */
+    const fields = {
+        type: image[header + qdosFileType],
+        access: image[header + qdosFileAccess],
+        data: cpu.readPointerLong(image, header + qdosFileData) | 0,
+        extra: cpu.readPointerLong(image, header + qdosFileExtra) | 0,
+        ver: cpu.asI16(cpu.readPointerWord(image, header + fileVersion)),
+        date,
+        backup,
+    };
+    if (folder.qdosTimeMatches(date, node.mtimeMs)) {
+        fields.date = null;
+    }
+    if (backup === date) {
+        fields.backup = null;
+    }
+    editFolderMeta(drive, folderHostPath(state, node), fields, node);
+}
+
+/**
  * Mark the medium changed: flag it for saving, count the write for the
  * activity light, and bump the update counter in its header, as SMSQ/E does.
  *
@@ -2427,6 +2634,10 @@ function freeSectors(state) {
 function markModified(state) {
     state.modified = true;
     state.writeCount += 1;
+    if (state.folder !== null) {
+        scheduleFolderFlush(state);
+        return;
+    }
     let offset = winUpdateCheckOffset;
     if (state.floppy) {
         offset = flpUpdateCountOffset;
@@ -2478,10 +2689,10 @@ function readHeaderName(bytes, header) {
  *
  * @param {State} state
  * @param {FileId} parent
- * @param {number} entries
  * @returns {number}
  */
-function freeDirectoryEntry(state, parent, entries) {
+function freeDirectoryEntry(state, parent) {
+    const entries = Math.floor(storedFileLength(state, parent) / fileHeaderSize);
     const cursor = {cluster: parent.file, index: 0};
     for (let entry = 1; entry < entries; entry += 1) {
         const header = directoryHeader(state, parent, entry, cursor);
@@ -2490,6 +2701,25 @@ function freeDirectoryEntry(state, parent, entries) {
         }
     }
     return Math.max(entries, 1);
+}
+
+/**
+ * Grow the directory if needed and return the slot's offset, or -1 on failure.
+ *
+ * @param {State} state
+ * @param {FileId} parent
+ * @param {number} entry
+ * @returns {number}
+ */
+function reserveDirectoryHeader(state, parent, entry) {
+    const length = (entry + 1) * fileHeaderSize;
+    if (length > storedFileLength(state, parent)) {
+        if (!ensureFileCapacity(state, parent, length)) {
+            return -1;
+        }
+        setStoredLength(state, parent, length);
+    }
+    return directoryHeader(state, parent, entry, null);
 }
 
 /**
@@ -2524,6 +2754,9 @@ function directoryHeader(state, directory, entry, cursor) {
 function fileSectorOffset(state, file, sector, cursor) {
     if (sector < 0) {
         return -1;
+    }
+    if (state.folder !== null) {
+        return folderSectorOffset(state, file.file, sector);
     }
     if (!state.floppy) {
         const index = Math.floor(sector / state.sectorsPerCluster);
@@ -2700,4 +2933,976 @@ function writeQdosName(bytes, offset, name, maxLength) {
  */
 function firstFloppyDataBlock(state) {
     return Math.floor(state.sectorsPerCluster / state.sectorsPerBlock);
+}
+
+/**
+ * Mount WIN1_ from a host folder. The folder is read before the current
+ * medium is replaced, so a failed read leaves that medium in place. A folder
+ * that is already mounted is written back first; if that write fails it stays.
+ *
+ * @param {State} state
+ * @param {import("./folder.js").HostStore} store
+ * @param {string} name
+ * @param {function(string | null): void} onDone
+ */
+export function mountFolder(state, store, name, onDone) {
+    const generation = state.generation;
+    readFolderSnapshot(store, function (err, metaBytes, metaMtime, entries) {
+        if (err !== null || entries === null) {
+            onDone(err ?? "Could not list the folder.");
+            return;
+        }
+        // The guest could still write to the old folder during the listing.
+        flushFolder(state, function (writeError) {
+            if (writeError === null && generation === state.generation) {
+                installFolder(state, store, name, metaBytes, metaMtime, entries);
+            }
+            onDone(writeError);
+        });
+    });
+}
+
+/**
+ * Drain all batches before notifying callers, including Eject. A guest
+ * write during a flush belongs to the following batch.
+ *
+ * @param {State} state
+ * @param {function(string | null): void} onDone
+ */
+export function flushFolder(state, onDone) {
+    const drive = state.folder;
+    if (drive === null) {
+        onDone(null);
+        return;
+    }
+    if (drive.timer !== 0) {
+        clearTimeout(drive.timer);
+        drive.timer = 0;
+    }
+    if (drive.flushing) {
+        drive.flushWait.push(onDone);
+        return;
+    }
+    if (!folderHostWorkLeft(drive)) {
+        onDone(null);
+        return;
+    }
+    drive.flushing = true;
+    /**
+     * @param {string | null} err
+     */
+    const finish = function (err) {
+        // A file written again while its previous bytes were still in flight
+        // is dirty once more. Drain that batch before anyone unmounts.
+        if (err === null && state.folder === drive && folderHostWorkLeft(drive)) {
+            runFolderFlush(state, drive, finish);
+            return;
+        }
+        drive.flushing = false;
+        drive.writeError = err;
+        if (state.folder === drive && err === null) {
+            state.modified = false;
+        }
+        const waiting = drive.flushWait;
+        drive.flushWait = [];
+        onDone(err);
+        for (const callback of waiting) {
+            callback(err);
+        }
+    };
+    runFolderFlush(state, drive, finish);
+}
+
+/**
+ * Write a mounted folder back, then eject it. An image ejects immediately.
+ * A failed write leaves the folder mounted.
+ *
+ * @param {State} state
+ * @param {function(string | null): void} onDone
+ */
+export function release(state, onDone) {
+    const generation = state.generation;
+    flushFolder(state, function (err) {
+        if (err === null && state.generation === generation) {
+            eject(state);
+        }
+        onDone(err);
+    });
+}
+
+/**
+ * Keep the host path in sync with a rename or MAKE_DIR. A new file
+ * that has not been flushed yet only needs a write at its final name.
+ *
+ * @param {State} state
+ * @param {FileId} file
+ * @param {string} local
+ */
+function moveFolderNode(state, file, local) {
+    const drive = state.folder;
+    const node = drive?.nodes.get(file.file);
+    if (drive === null || node === undefined) {
+        return;
+    }
+    const from = folderHostPath(state, node);
+    node.parentId = file.parent;
+    node.entry = file.entry;
+    node.name = local;
+    const to = folderHostPath(state, node);
+    const fields = drive.meta.map.get(from);
+    editFolderMeta(drive, from, undefined);
+    // Clear a stale destination row even when the source has no metadata.
+    editFolderMeta(drive, to, fields);
+    if (node.onDisk) {
+        drive.journal.push({op: "move", path: from, to});
+    }
+}
+
+/**
+ * Keep the original fields for the first edit to each path. Field records
+ * are replaced as a whole, so the saved values stay valid until writeback.
+ *
+ * @param {FolderDrive} drive
+ * @param {string} path
+ * @param {import("./folder.js").MetaFields | undefined} fields
+ * @param {FolderNode} [node] The header edited by the guest, if any.
+ */
+function editFolderMeta(drive, path, fields, node) {
+    let previous = drive.meta.map.get(path);
+    if (node !== undefined) {
+        // A root refresh can load newer metadata while this file is open.
+        previous = node.headerMeta;
+        node.headerMeta = fields;
+    }
+    if (previous === fields) {
+        return;
+    }
+    if (!drive.metaBefore.has(path)) {
+        drive.metaBefore.set(path, previous);
+    }
+    folder.setMeta(drive.meta, path, fields);
+}
+
+/**
+ * Read QL.META and the root listing before either result is used.
+ *
+ * @param {import("./folder.js").HostStore} store
+ * @param {function(string | null, Uint8Array | null, number, import("./folder.js").HostEntry[] | null): void} onDone
+ */
+function readFolderSnapshot(store, onDone) {
+    store.read(folder.metaName, function (err, bytes, mtime) {
+        if (err !== null) {
+            onDone(err, null, 0, null);
+            return;
+        }
+        store.list("", function (listError, entries) {
+            onDone(listError, bytes, mtime, entries);
+        });
+    });
+}
+
+/**
+ * Install a folder that has already been read. The previous medium is dropped
+ * only after that read has succeeded.
+ *
+ * @param {State} state
+ * @param {import("./folder.js").HostStore} store
+ * @param {string} name
+ * @param {Uint8Array | null} metaBytes
+ * @param {number} metaMtime
+ * @param {import("./folder.js").HostEntry[]} entries
+ */
+function installFolder(state, store, name, metaBytes, metaMtime, entries) {
+    eject(state);
+    state.image = new Uint8Array(sectorSize * 8);
+    state.name = name;
+    state.inserted = true;
+    state.rootFile = folderRootId;
+    state.chainCuts = 0;
+    const medium = new Uint8Array(mediumNameSize);
+    medium.fill(0x20);
+    const label = name.slice(0, mediumNameSize);
+    for (let i = 0; i < label.length; i += 1) {
+        const code = label.charCodeAt(i);
+        if (code > 0 && code < 256) {
+            medium[i] = code;
+        }
+    }
+    /** @type {FolderDrive} */
+    const drive = {
+        store,
+        nodes: new Map(),
+        nextId: folderRootId + 1,
+        used: 0,
+        meta: folder.parseMeta(folder.decodeText(metaBytes)),
+        metaBefore: new Map(),
+        metaSeen: metaBytes !== null,
+        metaMtimeMs: metaMtime,
+        block: null,
+        waitingCpu: null,
+        fail: 0,
+        journal: [],
+        timer: 0,
+        flushing: false,
+        writeError: null,
+        flushWait: [],
+        medium,
+        pass: 1,
+    };
+    state.folder = drive;
+    const root = blankFolderNode(folderRootId, 0, "", true);
+    drive.nodes.set(root.id, root);
+    applyFolderList(state, root, entries);
+    drive.pass += 1;
+}
+
+/**
+ * @param {number} id
+ * @param {number} parentId
+ * @param {string} name
+ * @param {boolean} isDirectory
+ * @returns {FolderNode}
+ */
+function blankFolderNode(id, parentId, name, isDirectory) {
+    return {
+        id,
+        parentId,
+        entry: -1,
+        name,
+        isDirectory,
+        listed: false,
+        hiddenEntries: false,
+        onDisk: false,
+        dirty: false,
+        seenPass: 0,
+        readPass: 0,
+        base: 0,
+        capacity: 0,
+        length: fileHeaderSize,
+        mtimeMs: 0,
+        headerMeta: undefined,
+    };
+}
+
+/**
+ * Drop the folder record. An in-flight write keeps the store it already captured.
+ *
+ * @param {State} state
+ */
+function discardFolder(state) {
+    const drive = state.folder;
+    if (drive === null) {
+        return;
+    }
+    if (drive.timer !== 0) {
+        clearTimeout(drive.timer);
+        drive.timer = 0;
+    }
+    cancelFolderWait(drive);
+    state.folder = null;
+}
+
+/**
+ * Journal entries, header text, or file bytes a flush has not yet copied.
+ * Directory nodes are not written as payloads, so a dirty directory is not
+ * a reason to start another flush.
+ *
+ * @param {FolderDrive} drive
+ * @returns {boolean}
+ */
+function folderHostWorkLeft(drive) {
+    if (drive.journal.length !== 0 || drive.metaBefore.size !== 0) {
+        return true;
+    }
+    for (const node of drive.nodes.values()) {
+        if (node.dirty && !node.isDirectory) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Ask the open to list `nodeId` when its directory is missing or stale.
+ * True when the caller should stop and honour `block`.
+ *
+ * @param {State} state
+ * @param {number} nodeId
+ * @returns {boolean}
+ */
+function folderBlockIfStale(state, nodeId) {
+    const drive = state.folder;
+    if (drive === null) {
+        return false;
+    }
+    if (drive.block !== null) {
+        return true;
+    }
+    const node = drive.nodes.get(nodeId);
+    if (node === undefined || !node.isDirectory) {
+        return false;
+    }
+    if (node.listed && (node.seenPass === drive.pass || drive.flushing || folderHostWorkLeft(drive))) {
+        return false;
+    }
+    drive.block = {kind: "list", node};
+    return true;
+}
+
+/**
+ * Complete one request before retrying the driver opcode. The request itself
+ * identifies the wait, so a late reply after reset or eject has no effect.
+ *
+ * @param {State} state
+ * @param {FolderDrive} drive
+ * @param {Cpu} c
+ */
+function satisfyFolderBlock(state, drive, c) {
+    const block = drive.block;
+    if (block === null) {
+        return;
+    }
+    const finish = function (/** @type {number} */ error) {
+        if (drive.block === block) {
+            cancelFolderWait(drive);
+            drive.fail = error;
+        }
+    };
+    if (block.kind === "flush") {
+        flushFolder(state, function (err) {
+            if (err !== null) {
+                finish(qerrDf);
+                return;
+            }
+            finish(0);
+        });
+    } else if (block.kind === "list") {
+        drive.store.list(folderHostPath(state, block.node), function (err, entries) {
+            if (drive.block !== block) {
+                return;
+            }
+            if (err !== null || entries === null) {
+                finish(qerrDf);
+                return;
+            }
+            acceptFolderList(state, block.node, entries, finish);
+        });
+    } else {
+        drive.store.read(folderHostPath(state, block.node), function (err, bytes, mtime) {
+            if (drive.block !== block) {
+                return;
+            }
+            if (err !== null) {
+                finish(qerrDf);
+            } else if (bytes === null) {
+                finish(qerrNf);
+            } else {
+                finish(applyFolderRead(state, block.node, bytes, mtime));
+            }
+        });
+    }
+    if (drive.block === block) {
+        drive.waitingCpu = c;
+        c.hostWait = true;
+        c.pc = c.currentInstructionPc;
+    }
+}
+
+/** @param {FolderDrive} drive */
+function cancelFolderWait(drive) {
+    drive.block = null;
+    drive.fail = 0;
+    if (drive.waitingCpu !== null) {
+        drive.waitingCpu.hostWait = false;
+        drive.waitingCpu = null;
+    }
+}
+
+/**
+ * Take a root listing's QL.META when its modification time moved, then rebuild
+ * the directory. A guest header edit keeps the copy already in memory.
+ *
+ * @param {State} state
+ * @param {FolderNode} node
+ * @param {import("./folder.js").HostEntry[]} entries
+ * @param {function(number): void} onDone
+ */
+function acceptFolderList(state, node, entries, onDone) {
+    const drive = state.folder;
+    if (drive === null) {
+        return;
+    }
+    const block = drive.block;
+    /** @type {import("./folder.js").HostEntry | null} */
+    let metaHit = null;
+    if (node.id === folderRootId) {
+        for (let i = 0; i < entries.length; i += 1) {
+            if (entries[i].kind === "file" && entries[i].name.toUpperCase() === folder.metaName) {
+                metaHit = entries[i];
+                break;
+            }
+        }
+    }
+    if (metaHit !== null && drive.metaBefore.size === 0 && metaHit.mtimeMs !== drive.metaMtimeMs) {
+        drive.store.read(folder.metaName, function (err, bytes, mtime) {
+            if (drive.block !== block) {
+                return;
+            }
+            if (err !== null) {
+                onDone(qerrDf);
+                return;
+            }
+            drive.meta = folder.parseMeta(folder.decodeText(bytes));
+            drive.metaSeen = bytes !== null;
+            drive.metaMtimeMs = mtime;
+            applyFolderList(state, node, entries);
+            onDone(0);
+        });
+        return;
+    }
+    if (node.id === folderRootId && metaHit === null && drive.metaSeen && drive.metaBefore.size === 0) {
+        drive.meta = folder.parseMeta("");
+        drive.metaSeen = false;
+        drive.metaMtimeMs = 0;
+    }
+    applyFolderList(state, node, entries);
+    onDone(0);
+}
+
+/**
+ * Rebuild one directory from a host listing. Names that cannot be QDOS names
+ * are skipped. Two host names that fold together become the first in sorted order.
+ *
+ * @param {State} state
+ * @param {FolderNode} dirNode
+ * @param {import("./folder.js").HostEntry[]} entries
+ */
+function applyFolderList(state, dirNode, entries) {
+    const drive = state.folder;
+    if (drive === null) {
+        return;
+    }
+    entries.sort(compareFolderName);
+    /** @type {Map<string, FolderNode>} */
+    const existing = new Map();
+    for (const child of drive.nodes.values()) {
+        if (child.parentId === dirNode.id) {
+            existing.set(child.name.toUpperCase(), child);
+        }
+    }
+    const parentQdos = folderQdosName(state, dirNode);
+    /** @type {Set<string>} */
+    const seen = new Set();
+    /** @type {FolderNode[]} */
+    const kept = [];
+    for (const entry of entries) {
+        if (!hostComponentOk(entry.name)) {
+            continue;
+        }
+        const folded = entry.name.toUpperCase();
+        if (seen.has(folded)) {
+            continue;
+        }
+        if (dirNode.id === folderRootId && folded === folder.metaName) {
+            continue;
+        }
+        let qdos = entry.name;
+        if (parentQdos !== "") {
+            qdos = parentQdos + "_" + entry.name;
+        }
+        if (qdos.length > maxNameLength) {
+            continue;
+        }
+        const previous = existing.get(folded);
+        if (previous !== undefined && folderNodeOpen(state, previous.id)) {
+            seen.add(folded);
+            kept.push(previous);
+            continue;
+        }
+        let child = previous;
+        if (child === undefined) {
+            if (drive.nextId > 0xFFFF) {
+                continue;
+            }
+            const id = drive.nextId;
+            drive.nextId += 1;
+            child = blankFolderNode(id, dirNode.id, entry.name, entry.kind === "directory");
+            drive.nodes.set(id, child);
+        }
+        child.onDisk = true;
+        child.name = entry.name;
+        child.mtimeMs = entry.mtimeMs;
+        child.isDirectory = entry.kind === "directory";
+        // A listing only needs the length. Allocate space on the first read
+        // or write, so even a very large unrelated host file costs no payload.
+        if (!child.isDirectory) {
+            child.listed = false;
+            child.length = Math.min(fileHeaderSize + entry.size, 0x7FFFFFFF);
+        } else if (!child.listed) {
+            child.length = fileHeaderSize;
+        }
+        seen.add(folded);
+        kept.push(child);
+    }
+    for (const child of existing.values()) {
+        if (seen.has(child.name.toUpperCase())) {
+            continue;
+        }
+        if (folderNodeOpen(state, child.id)) {
+            kept.push(child);
+            continue;
+        }
+        drive.nodes.delete(child.id);
+    }
+    dirNode.hiddenEntries = seen.size < entries.length;
+    // Only missing files held open were appended out of order.
+    if (kept.length > seen.size) {
+        kept.sort(compareFolderName);
+    }
+    rebuildFolderDirectory(state, dirNode, kept);
+    dirNode.listed = true;
+    dirNode.seenPass = drive.pass;
+}
+
+/**
+ * Copy the requested payload and refresh its directory entry.
+ *
+ * @param {State} state
+ * @param {FolderNode} node
+ * @param {Uint8Array} bytes
+ * @param {number} mtimeMs
+ * @returns {number}
+ */
+function applyFolderRead(state, node, bytes, mtimeMs) {
+    const drive = state.folder;
+    const length = fileHeaderSize + bytes.length;
+    if (drive === null || !growFolderNode(state, node, length)) {
+        return qerrDf;
+    }
+    state.image.set(bytes, node.base + fileHeaderSize);
+    node.length = length;
+    node.readPass = drive.pass;
+    node.mtimeMs = mtimeMs;
+    const header = fileHeader(state, {parent: node.parentId, file: node.id, entry: node.entry});
+    if (header < 0) {
+        return qerrBm;
+    }
+    fillFolderEntry(state, header, node, readHeaderName(state.image, header));
+    return 0;
+}
+
+/**
+ * Write a directory's headers, entry 0 for itself and then each child.
+ *
+ * @param {State} state
+ * @param {FolderNode} dirNode
+ * @param {FolderNode[]} children
+ */
+function rebuildFolderDirectory(state, dirNode, children) {
+    const length = (children.length + 1) * fileHeaderSize;
+    if (!growFolderNode(state, dirNode, length)) {
+        return;
+    }
+    state.image.fill(0, dirNode.base, dirNode.base + length);
+    dirNode.length = length;
+    const qdos = folderQdosName(state, dirNode);
+    fillFolderEntry(state, dirNode.base, dirNode, qdos);
+    for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        child.parentId = dirNode.id;
+        child.entry = i + 1;
+        let childQdos = child.name;
+        if (qdos !== "") {
+            childQdos = qdos + "_" + child.name;
+        }
+        fillFolderEntry(state, dirNode.base + child.entry * fileHeaderSize, child, childQdos);
+    }
+    // Sorting can change an open channel's slot without changing its file.
+    for (const channel of state.channels.values()) {
+        if (channel.file.parent === dirNode.id) {
+            const child = state.folder?.nodes.get(channel.file.file);
+            if (child !== undefined) {
+                channel.file.entry = child.entry;
+            }
+        }
+    }
+    if (dirNode.entry < 0) {
+        return;
+    }
+    const parentHeader = fileHeader(state, {parent: dirNode.parentId, file: dirNode.id, entry: dirNode.entry});
+    if (parentHeader >= 0) {
+        cpu.writePointerLong(state.image, parentHeader + qdosFileLength, length);
+    }
+}
+
+/**
+ * @param {State} state
+ * @param {number} header
+ * @param {FolderNode} node
+ * @param {string} qdosName
+ */
+function fillFolderEntry(state, header, node, qdosName) {
+    state.image.fill(0, header, header + fileHeaderSize);
+    cpu.writePointerLong(state.image, header + qdosFileLength, node.length);
+    writeHeaderName(state.image, header, qdosName);
+    cpu.writePointerWord(state.image, header + fileIdOffset, node.id);
+    let date = folder.qdosTime(node.mtimeMs);
+    let backup = date;
+    if (node.isDirectory) {
+        state.image[header + qdosFileType] = directoryType;
+    } else {
+        if (!folderNodeOpen(state, node.id)) {
+            node.headerMeta = state.folder?.meta.map.get(folderHostPath(state, node));
+        }
+        const fields = node.headerMeta;
+        if (fields !== undefined) {
+            state.image[header + qdosFileAccess] = fields.access;
+            state.image[header + qdosFileType] = fields.type;
+            cpu.writePointerLong(state.image, header + qdosFileData, fields.data);
+            cpu.writePointerLong(state.image, header + qdosFileExtra, fields.extra);
+            cpu.writePointerWord(state.image, header + fileVersion, fields.ver);
+            date = fields.date ?? date;
+            backup = fields.backup ?? date;
+        }
+    }
+    cpu.writePointerLong(state.image, header + qdosFileUpdate, date);
+    cpu.writePointerLong(state.image, header + fileBackupDate, backup);
+}
+
+/**
+ * Replay the journal, then dirty payloads, then QL.META. Bytes are copied
+ * before the write so a later guest store cannot change what is in flight.
+ *
+ * @param {State} state
+ * @param {FolderDrive} drive
+ * @param {function(string | null): void} onDone
+ */
+function runFolderFlush(state, drive, onDone) {
+    const pending = drive.journal;
+    drive.journal = [];
+    /** @type {{node: FolderNode, path: string, bytes: Uint8Array}[]} */
+    const dirty = [];
+    for (const node of drive.nodes.values()) {
+        if (!node.dirty || node.isDirectory) {
+            continue;
+        }
+        dirty.push({
+            node,
+            path: folderHostPath(state, node),
+            bytes: state.image.slice(node.base + fileHeaderSize, node.base + node.length),
+        });
+        node.dirty = false;
+        node.onDisk = true;
+    }
+    /** @type {import("./folder.js").MetaChange[]} */
+    const changes = [];
+    for (const [path, before] of drive.metaBefore) {
+        changes.push({path, before, after: drive.meta.map.get(path)});
+    }
+    drive.metaBefore.clear();
+    let cursor = 0;
+    let fileIndex = 0;
+    /**
+     * @param {string} err
+     */
+    const fail = function (err) {
+        const left = pending.slice(cursor);
+        drive.journal = left.concat(drive.journal);
+        for (let i = fileIndex; i < dirty.length; i += 1) {
+            dirty[i].node.dirty = true;
+        }
+        // Retry against the original host values, including paths the
+        // guest edited again while this batch was in flight.
+        for (const change of changes) {
+            drive.metaBefore.set(change.path, change.before);
+        }
+        onDone(err);
+    };
+    const stepMeta = function () {
+        if (changes.length === 0) {
+            onDone(null);
+            return;
+        }
+        folder.saveMeta(drive.store, changes, function (err, merged, present) {
+            if (err !== null || merged === null) {
+                fail(err ?? "Could not save QL.META.");
+                return;
+            }
+            // The next batch may already have newer guest values.
+            for (const path of drive.metaBefore.keys()) {
+                folder.setMeta(merged, path, drive.meta.map.get(path));
+            }
+            drive.meta = merged;
+            drive.metaSeen = present;
+            drive.metaMtimeMs = 0;
+            onDone(null);
+        });
+    };
+    const stepFiles = function () {
+        if (fileIndex >= dirty.length) {
+            stepMeta();
+            return;
+        }
+        const item = dirty[fileIndex];
+        drive.store.write(item.path, item.bytes, function (err) {
+            if (err !== null) {
+                fail(err);
+                return;
+            }
+            fileIndex += 1;
+            stepFiles();
+        });
+    };
+    const stepJournal = function () {
+        if (cursor >= pending.length) {
+            stepFiles();
+            return;
+        }
+        const job = pending[cursor];
+        runFolderJob(drive.store, job, function (err) {
+            if (err !== null) {
+                fail(err);
+                return;
+            }
+            cursor += 1;
+            stepJournal();
+        });
+    };
+    stepJournal();
+}
+
+/**
+ * @param {import("./folder.js").HostStore} store
+ * @param {FolderJob} job
+ * @param {function(string | null): void} onDone
+ */
+function runFolderJob(store, job, onDone) {
+    if (job.op === "remove") {
+        store.remove(job.path, onDone);
+        return;
+    }
+    if (job.op === "mkdir") {
+        store.mkdir(job.path, onDone);
+        return;
+    }
+    store.move(job.path, job.to, onDone);
+}
+
+/**
+ * @param {State} state
+ */
+function scheduleFolderFlush(state) {
+    const drive = state.folder;
+    if (drive === null || drive.flushing) {
+        return;
+    }
+    if (drive.timer !== 0) {
+        clearTimeout(drive.timer);
+    }
+    drive.timer = setTimeout(function () {
+        if (state.folder !== drive) {
+            return;
+        }
+        drive.timer = 0;
+        flushFolder(state, function () {});
+    }, folderFlushDelayMs);
+}
+
+/**
+ * @param {State} state
+ * @param {number} nodeId
+ * @param {number} sector
+ * @returns {number}
+ */
+function folderSectorOffset(state, nodeId, sector) {
+    const node = state.folder?.nodes.get(nodeId);
+    if (node === undefined) {
+        return -1;
+    }
+    const offset = sector * sectorSize;
+    if (offset < 0 || offset >= node.capacity) {
+        return -1;
+    }
+    return node.base + offset;
+}
+
+/**
+ * @param {State} state
+ * @param {number} bytes
+ */
+function ensureFolderImage(state, bytes) {
+    if (state.image.length >= bytes) {
+        return;
+    }
+    let size = state.image.length;
+    if (size < sectorSize * 8) {
+        size = sectorSize * 8;
+    }
+    while (size < bytes) {
+        size *= 2;
+    }
+    const next = new Uint8Array(size);
+    next.set(state.image);
+    state.image = next;
+}
+
+/**
+ * Grow a node's arena, in place when it is the last region, otherwise by
+ * leaving the old region behind.
+ *
+ * @param {State} state
+ * @param {FolderNode} node
+ * @param {number} byteLength
+ * @returns {boolean}
+ */
+function growFolderNode(state, node, byteLength) {
+    const drive = state.folder;
+    if (drive === null || byteLength > folder.maxFileBytes + fileHeaderSize) {
+        return false;
+    }
+    const need = Math.ceil(byteLength / sectorSize) * sectorSize;
+    if (need <= node.capacity) {
+        return true;
+    }
+    let base = node.base;
+    if (base + node.capacity !== drive.used) {
+        base = drive.used;
+    }
+    drive.used = base + need;
+    ensureFolderImage(state, drive.used);
+    if (base !== node.base && node.capacity > 0) {
+        const copy = Math.min(node.length, node.capacity);
+        state.image.copyWithin(base, node.base, node.base + copy);
+    }
+    node.base = base;
+    node.capacity = need;
+    return true;
+}
+
+/**
+ * The host path of a node, with `/` between directory components.
+ *
+ * @param {State} state
+ * @param {FolderNode} node
+ * @returns {string}
+ */
+function folderHostPath(state, node) {
+    const drive = state.folder;
+    if (drive === null || node.parentId === 0) {
+        return "";
+    }
+    /** @type {string[]} */
+    const names = [];
+    let current = node;
+    for (let guard = 0; current.parentId !== 0 && guard < 40; guard += 1) {
+        names.push(current.name);
+        const parent = drive.nodes.get(current.parentId);
+        if (parent === undefined) {
+            break;
+        }
+        current = parent;
+    }
+    return names.reverse().join("/");
+}
+
+/**
+ * The QDOS name stored for a node. The root's name is empty.
+ *
+ * @param {State} state
+ * @param {FolderNode} node
+ * @returns {string}
+ */
+function folderQdosName(state, node) {
+    if (node.parentId === 0) {
+        return "";
+    }
+    const header = fileHeader(state, {parent: node.parentId, file: node.id, entry: node.entry});
+    if (header < 0) {
+        return node.name;
+    }
+    return readHeaderName(state.image, header);
+}
+
+/**
+ * Strip the matched directory prefix for a host folder, rejecting invalid
+ * components and the reserved metadata name before changing the directory.
+ *
+ * @param {State} state
+ * @param {FileId} parent
+ * @param {string} name
+ * @returns {string | number}
+ */
+function folderLocalName(state, parent, name) {
+    if (state.folder === null) {
+        return name;
+    }
+    if (parent.entry >= 0) {
+        const header = fileHeader(state, parent);
+        if (header < 0) {
+            return qerrBm;
+        }
+        name = name.slice(readHeaderName(state.image, header).length + 1);
+    } else if (name.toUpperCase() === folder.metaName) {
+        return qerrIu;
+    }
+    if (!hostComponentOk(name)) {
+        return qerrBn;
+    }
+    return name;
+}
+
+/**
+ * A single host component: Latin-1, not empty, and not `.`, `..`, or a slash.
+ *
+ * @param {string} name
+ * @returns {boolean}
+ */
+function hostComponentOk(name) {
+    if (name === "" || name === "." || name === "..") {
+        return false;
+    }
+    for (let i = 0; i < name.length; i += 1) {
+        const code = name.charCodeAt(i);
+        if (code === 0 || code === 0x2F || code > 255) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * @param {State} state
+ * @param {number} nodeId
+ * @returns {boolean}
+ */
+function folderNodeOpen(state, nodeId) {
+    for (const channel of state.channels.values()) {
+        if (channel.file.file === nodeId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @param {{name: string}} a
+ * @param {{name: string}} b
+ * @returns {number}
+ */
+function compareFolderName(a, b) {
+    const left = a.name.toUpperCase();
+    const right = b.name.toUpperCase();
+    if (left < right) {
+        return -1;
+    }
+    if (left > right) {
+        return 1;
+    }
+    if (a.name < b.name) {
+        return -1;
+    }
+    if (a.name > b.name) {
+        return 1;
+    }
+    return 0;
 }

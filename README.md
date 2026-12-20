@@ -6,10 +6,11 @@ QLRun is a browser emulator for the Sinclair QL. It loads the bundled JS or
 JSU system ROM, or the bundled Minerva ROM, from `roms/`, paints the ZX8301
 display, talks to the ZX8302 IPC for keyboard, beeper, and Microdrive, and
 emulates the original AY-3-8910 QSound card and the YM2203-compatible QSound2.
-It also mounts writable QLWA `.win` hard disk images as `WIN1_` and writable
-QL5A/QL5B `.img` floppy images as `FLP1_`, connects the host mouse as the PS/2
-mouse of a QIMSI ROM-port interface or as the Pointer Environment pointer, and
-connects SER1 and SER2 to host serial ports through Web Serial.
+It also mounts writable QLWA `.win` hard disk images, or a host folder, as
+`WIN1_`, and writable QL5A/QL5B `.img` floppy images as `FLP1_`. It connects
+the host mouse as the PS/2 mouse of a QIMSI ROM-port interface or as the
+Pointer Environment pointer, and connects SER1 and SER2 to host serial ports
+through Web Serial.
 
 No build, package manager, or external library is required. The page uses
 plain JavaScript. `tsconfig.json` is only for optional static checking during
@@ -122,7 +123,7 @@ parameter. Below 900 px the settings stack under the screen.
 
 Files dropped anywhere on the page go where their names say: `.mdv` into MDV1,
 or MDV2 while MDV1 holds a cartridge; the first `.mdv` in a `.zip` likewise;
-`.win` into WIN1; `.img` into FLP1; and `.rom` or `.bin` in place of the
+`.win` or a folder into WIN1; `.img` into FLP1; and `.rom` or `.bin` in place of the
 system ROM, which resets the machine. Other files are reported in the status
 bar.
 
@@ -168,6 +169,28 @@ An empty card shows a dotted outline.
   current image and clears the badge; Eject discards the mounted copy. The
   bundled system ROMs expose it as `WIN1_`; an unsupported ROM is reported on
   the card.
+
+  Folder mounts a host folder as `WIN1_` in Chrome, Edge, or Opera, on a page
+  served over https:// or from localhost. Dropping a folder does the same.
+  Each host file is the QDOS file without its 64-byte header, and each
+  directory is a level-2 directory: `games/bruce` is the QDOS file
+  `games_bruce`. The guest does not see `QL.META` at the folder root. That
+  text file lists only the files whose type, dataspace, or other header
+  fields differ from the defaults. You can edit it by hand. Before saving
+  `QL.META`, QLRun rereads it and merges the entries the QL changed. If
+  both sides changed the same entry differently, QLRun leaves `QL.META`
+  untouched. The WIN1 card shows the conflicting path and the QL's edit.
+  Save a copy of your host edit, resolve the entry as shown, then retry
+  Eject. File contents and renames may already have been written.
+
+  Files are read on demand, with a limit of 16 MiB per file. Renaming a
+  file copies it to the new name before deleting the original. `MAKE_DIR`
+  can move files into the new directory, but cannot move existing directories.
+
+  Writes go back to the host files. Save is disabled and the sector meter
+  stays hidden. Eject, Load and New wait for pending writes. If a write
+  fails, the folder stays mounted so you can retry. Browsers that cannot
+  choose a folder disable the Folder button.
 - FLP1 - Load mounts a QL5A or QL5B floppy `.img` without resetting the
   machine. New offers DD and HD, which insert an empty, formatted 720 KiB
   QL5A or 1440 KiB QL5B image named `flp1.img`, laid out as SMSQ/E formats
@@ -402,7 +425,9 @@ on the QL.
 - `io.js` - HTTP GET and local file reads.
 - `machine.js` - CPU ownership, memory map, ZX8301/ZX8302, Microdrive, serial ports, QSound/QSound2, QIMSI window, and frame run.
 - `cpu.js` - MC68008 state and execution core.
-- `disk.js` - writable QLWA hard disk and QL5A/QL5B floppy images with their QDOS `WIN1_` and `FLP1_` host drivers.
+- `disk.js` - writable QLWA hard disk and QL5A/QL5B floppy images, and a host folder mounted as `WIN1_`, with their QDOS drivers.
+- `folder.js` - host folder access for `WIN1_` and the `QL.META` text file, with callbacks around the File System Access API.
+- `filesystem.d.ts` - check-only declarations for the File System Access API.
 - `ay.js` - AY-3-8910/YM2149 PSG synthesis used by the sound cards.
 - `fm.js` - YM2203 FM synthesis used by QSound2.
 - `qimsi.js` - QIMSI mouse registers and the PS/2 mouse behind them.

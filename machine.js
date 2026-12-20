@@ -873,6 +873,9 @@ export function clocksPerFrame(m) {
  * @param {Machine} m
  */
 export function runFrame(m) {
+    if (m.cpu.hostWait) {
+        return;
+    }
     if (!m.romLoaded) {
         resetVideo(m);
         if (m.blankFrameVersion !== m.frameVersion) {
@@ -900,6 +903,12 @@ export function runFrame(m) {
     // The cumulative CPU budget carries complete-instruction overshoot into
     // the next field, keeping guest time aligned with the display raster.
     cpu.executeCycleBudget(m.cpu, m.cpuBus, fieldEnd - m.cpu.cycleBudget);
+    // WIN1 is waiting on a host folder. Finish the field when that returns,
+    // with the clock still on the instruction that asked.
+    if (m.cpu.hostWait) {
+        m.cpu.cycleBudget = m.cpu.cycleCount;
+        return;
+    }
     renderVideoTo(m, m.cpu.cycleCount);
     renderAudioTo(m, m.cpu.cycleCount);
     serialAdvance(m);

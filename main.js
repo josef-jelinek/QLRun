@@ -1,5 +1,6 @@
 import * as boot from "./boot.js";
 import * as disk from "./disk.js";
+import * as folder from "./folder.js";
 import * as io from "./io.js";
 import * as joystick from "./joystick.js";
 import * as keyboard from "./keyboard.js";
@@ -13,7 +14,7 @@ import * as serial from "./serial.js";
 import * as sound from "./sound.js";
 
 /** YYMM followed by the release number, starting at zero each month. */
-const version = "2612.0";
+const version = "2612.1";
 const statsWindowMs = 1000;
 const carryFloorMs = -80;
 const activityHoldMs = 50;
@@ -90,6 +91,7 @@ const urlParamDefaults = {
  *   name: string,
  *   modified: boolean,
  *   driverReady: boolean,
+ *   writeError: string | null,
  *   generation: number,
  *   readCount: number,
  *   writeCount: number,
@@ -180,6 +182,9 @@ const ui = {
     newHddMenu:       /** @type {HTMLDetailsElement} */ (document.getElementById("new-hdd-menu")),
     newHdd4:          /** @type {HTMLButtonElement} */ (document.getElementById("new-hdd-4")),
     newHdd16:         /** @type {HTMLButtonElement} */ (document.getElementById("new-hdd-16")),
+    folderHdd:        /** @type {HTMLButtonElement} */ (document.getElementById("folder-hdd")),
+    hddNote:          /** @type {HTMLElement} */       (document.getElementById("hdd-note")),
+    hddNoteText:      /** @type {HTMLElement} */       (document.getElementById("hdd-note-text")),
     fdd:              driveControls("fdd", "led-flp1"),
     newFddMenu:       /** @type {HTMLDetailsElement} */ (document.getElementById("new-fdd-menu")),
     newFddDd:         /** @type {HTMLButtonElement} */ (document.getElementById("new-fdd-dd")),
@@ -666,9 +671,17 @@ window.ondrop = function (e) {
     e.preventDefault();
     dragDepth = 0;
     ui.drop.classList.remove("on");
-    if (e.dataTransfer.files.length > 0) {
-        loadDroppedFile(e.dataTransfer.files[0]);
-    }
+    // The drag data store is only readable during this event.
+    const file = e.dataTransfer.files[0];
+    folder.directoryFromDrop(e.dataTransfer.items?.[0], function (err, dir) {
+        if (dir !== null) {
+            mountHostFolder(dir);
+        } else if (file !== undefined) {
+            loadDroppedFile(file);
+        } else if (err !== null) {
+            showError(ui.dropInfo, err);
+        }
+    });
 };
 
 for (let drive = 0; drive < ui.mdv.length; drive += 1) {
@@ -803,14 +816,32 @@ if (configuredCartName !== "") {
 
 // New media mount without resetting the machine.
 ui.newHdd4.onclick = function () {
-    ui.newHddMenu.open = false;
-    disk.insertBlankHardDisk(ql.disks.win, 4 * sectorsPerMebibyte, "win1.win");
+    insertNewHardDisk(4 * sectorsPerMebibyte);
 };
 
 ui.newHdd16.onclick = function () {
-    ui.newHddMenu.open = false;
-    disk.insertBlankHardDisk(ql.disks.win, disk.maxReportedSectors, "win1.win");
+    insertNewHardDisk(disk.maxReportedSectors);
 };
+
+ui.folderHdd.onclick = function () {
+    folder.pick(function (err, dir) {
+        if (err !== null) {
+            showError(ui.hdd.info, err);
+            return;
+        }
+        if (dir === null) {
+            return;
+        }
+        mountHostFolder(dir);
+    });
+};
+
+const folderUnavailable = folder.availability();
+if (folderUnavailable !== "") {
+    ui.folderHdd.disabled = true;
+    ui.hddNoteText.textContent = folderUnavailable;
+    ui.hddNote.hidden = false;
+}
 
 ui.newFddDd.onclick = function () {
     ui.newFddMenu.open = false;
@@ -875,7 +906,11 @@ for (const drive of diskDrives) {
         downloadBytes(saved.name, saved.bytes, drive.fallbackName, drive.isName, drive.extension);
     };
     controls.eject.onclick = function () {
-        disk.eject(drive.state);
+        disk.release(drive.state, function (err) {
+            if (err !== null) {
+                showError(controls.info, err);
+            }
+        });
     };
 }
 
@@ -1059,6 +1094,7 @@ function newDriveStatus() {
         name: "",
         modified: false,
         driverReady: false,
+        writeError: null,
         generation: 1,
         readCount: 0,
         writeCount: 0,
@@ -1222,10 +1258,45 @@ function showReadError(el, err) {
  * @param {ArrayBuffer} buf
  */
 function insertDiskFile(state, controls, name, buf) {
-    const diskErr = disk.insert(state, buf, name);
-    if (diskErr !== null) {
-        showError(controls.info, diskErr);
+    disk.flushFolder(state, function (err) {
+        const error = err ?? disk.insert(state, buf, name);
+        if (error !== null) {
+            showError(controls.info, error);
+        }
+    });
+}
+
+/**
+ * Replace WIN1 with an empty QLWA image. A mounted folder is written back first.
+ *
+ * @param {number} sectors
+ */
+function insertNewHardDisk(sectors) {
+    ui.newHddMenu.open = false;
+    disk.flushFolder(ql.disks.win, function (err) {
+        if (err !== null) {
+            showError(ui.hdd.info, err);
+            return;
+        }
+        disk.insertBlankHardDisk(ql.disks.win, sectors, "win1.win");
+    });
+}
+
+/**
+ * Mount a host folder as WIN1_. The previous folder is written back first.
+ *
+ * @param {FileSystemDirectoryHandle} dir
+ */
+function mountHostFolder(dir) {
+    let name = dir.name;
+    if (name === "") {
+        name = "folder";
     }
+    disk.mountFolder(ql.disks.win, folder.browserStore(dir), name, function (err) {
+        if (err !== null) {
+            showError(ui.hdd.info, err);
+        }
+    });
 }
 
 /**
@@ -2086,7 +2157,7 @@ function refreshMdvCards(now) {
             info.modified !== status.modified ||
             info.generation !== status.generation
         ) {
-            showDrive(controls, info.inserted, info.name, info.modified, "No cartridge.");
+            showDrive(controls, info.inserted, info.name, info.modified, "No cartridge.", false);
             status.inserted = info.inserted;
             status.name = info.name;
             status.modified = info.modified;
@@ -2231,13 +2302,19 @@ function refreshDiskCard(state, status, controls, now, emptyLabel, driveName) {
         info.name !== status.name ||
         info.modified !== status.modified ||
         info.driverReady !== status.driverReady ||
+        info.writeError !== status.writeError ||
         info.generation !== status.generation
     ) {
         let name = info.name;
         if (info.inserted && !info.driverReady) {
             name += " (" + driveName + " unavailable)";
         }
-        showDrive(controls, info.inserted, name, info.modified, emptyLabel);
+        showDrive(controls, info.inserted, name, info.modified, emptyLabel, info.folder);
+        if (info.writeError !== null) {
+            showError(controls.info, info.writeError);
+            controls.info.title = info.writeError;
+        }
+        status.writeError = info.writeError;
         status.inserted = info.inserted;
         status.name = info.name;
         status.modified = info.modified;
@@ -2316,8 +2393,9 @@ function refreshSerialCards(now) {
  * @param {string} name
  * @param {boolean} modified
  * @param {string} emptyLabel
+ * @param {boolean} folder
  */
-function showDrive(controls, inserted, name, modified, emptyLabel) {
+function showDrive(controls, inserted, name, modified, emptyLabel, folder) {
     let label = emptyLabel;
     if (inserted) {
         label = name;
@@ -2325,7 +2403,24 @@ function showDrive(controls, inserted, name, modified, emptyLabel) {
     controls.card.classList.toggle("empty", !inserted);
     showInfo(controls.info, label);
     controls.modified.hidden = !(inserted && modified);
-    controls.download.disabled = !inserted;
+    let badgeTitle = "Changed since loading or the last Save; Save keeps the changes";
+    if (folder) {
+        badgeTitle = "Waiting to write back to the folder.";
+    }
+    controls.modified.title = badgeTitle;
+    controls.download.disabled = !inserted || folder;
+    if (controls.download.id === "download-hdd") {
+        let downloadTitle = "Save the hard disk image";
+        if (folder) {
+            downloadTitle = "A host folder stays on disk; Save does not apply.";
+        }
+        controls.download.title = downloadTitle;
+    }
+    let mediumTitle = "";
+    if (folder) {
+        mediumTitle = "Host folder.";
+    }
+    controls.info.title = mediumTitle;
     controls.eject.disabled = !inserted;
 }
 

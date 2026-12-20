@@ -128,6 +128,7 @@ const maxLinearLongAddr = addrMask - (longSize - 1);
  *   peripheralWaitCycles: number,
  *   instructionCycleOverride: number,
  *   cycleBudget: number,
+ *   hostWait: boolean,
  *   rewriteTarget: number,
  *   badAddress: number,
  *   badReadAccess: boolean,
@@ -236,6 +237,7 @@ export function create() {
         peripheralWaitCycles: 0,
         instructionCycleOverride: -1,
         cycleBudget: 0,
+        hostWait: false,
         rewriteTarget: rewriteInvalidTarget,
         badAddress: 0,
         badReadAccess: false,
@@ -251,7 +253,7 @@ export function create() {
  * @param {number} cycles
  */
 export function executeCycleBudget(c, bus, cycles) {
-    if (cycles <= 0) {
+    if (cycles <= 0 || c.hostWait) {
         return;
     }
     c.cycleBudget += cycles;
@@ -260,6 +262,11 @@ export function executeCycleBudget(c, bus, cycles) {
         executeCycleChunk(c, bus, Math.min(remaining, 0x7FFFFFFF));
         if (c.stopped) {
             c.cycleCount = c.cycleBudget;
+            return;
+        }
+        // A host drive is waiting on the browser. Leave the clock where the
+        // instruction stopped so the field can resume it.
+        if (c.hostWait) {
             return;
         }
     }
@@ -290,6 +297,10 @@ function executeTimedLoop(c, bus) {
         while (c.nInst > 0) {
             c.nInst -= 1;
             executeTimedPcInstruction(c, bus);
+            if (c.hostWait) {
+                c.nInst = 0;
+                return;
+            }
             if (c.cycleCount >= c.cycleLimit) {
                 c.nInst = 0;
                 break;
@@ -365,6 +376,7 @@ export function reset(c, bus) {
     c.cycleLimit = 0;
     c.instructionCycleOverride = -1;
     c.cycleBudget = 0;
+    c.hostWait = false;
     c.badAddress = 0;
     c.badReadAccess = false;
     c.rewriteTarget = rewriteInvalidTarget;
@@ -992,6 +1004,9 @@ function runGuestCall(c, bus, returnPc, instructionLimit) {
             c.nInst -= 1;
             remaining -= 1;
             executeTimedPcInstruction(c, bus);
+            if (c.hostWait) {
+                break;
+            }
         }
         // Out of instructions, an exception the last one raised is still
         // taken, so none is left for the outer loop.
@@ -1012,7 +1027,10 @@ function runGuestCall(c, bus, returnPc, instructionLimit) {
     c.nInst = savedNInst;
     c.nInst2 = savedNInst2;
     c.code = savedCode;
-    c.currentInstructionPc = savedInstructionPc;
+    // A nested host wait keeps the rewound instruction address.
+    if (!c.hostWait) {
+        c.currentInstructionPc = savedInstructionPc;
+    }
     c.accessActive = savedAccess;
     c.peripheralWaitCycles = savedPeripheralWaitCycles;
     c.instructionCycleOverride = savedOverride;
@@ -1147,6 +1165,12 @@ function executeLoadedOpcode(c, bus, opcode, instructionCycleStart) {
     c.instructionCycleOverride = -1;
     c.code = opcode;
     opcodeTable[opcode](c, bus);
+    // The handler rewinds PC and will run again once the host answers.
+    if (c.hostWait) {
+        c.accessActive = false;
+        c.currentInstructionPc = -1;
+        return;
+    }
 
     let expectedCycles = c.instructionCycleOverride;
     if (expectedCycles < 0) {
